@@ -8,6 +8,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .domain import MAX_LEGS, MAX_LONG_CONTRACTS, SHARES_PER_CONTRACT
+from .allocation import (
+    MAX_ALLOCATION_CUSTOMERS,
+    MAX_ALLOCATION_LOTS,
+)
 
 
 class LegInput(BaseModel):
@@ -271,3 +275,179 @@ class ReportRecordOut(BaseModel):
 class ReportHistoryOut(BaseModel):
     scenario_id: str
     reports: list[ReportRecordOut]
+
+
+class AllocationCustomerInput(BaseModel):
+    """一户到期空头手数。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    customer_id: str = Field(
+        min_length=1, max_length=64, description="客户号，分派内唯一"
+    )
+    short_lots: int = Field(
+        ge=1,
+        le=1000,
+        description="该户到期空头手数；各户合计至多 1000 手",
+    )
+
+
+class AllocationInput(BaseModel):
+    """为一档空头指派建立离线分派：客户空头手数 + 复算种子。"""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "seed": 20261127,
+                "customers": [
+                    {"customer_id": "C001", "short_lots": 3},
+                    {"customer_id": "C002", "short_lots": 2},
+                    {"customer_id": "C003", "short_lots": 1},
+                ],
+            }
+        },
+    )
+
+    seed: int = Field(
+        ge=0,
+        le=2**53 - 1,
+        description=(
+            "抽签种子；同一批客户手数 + 种子固定同一份逐手顺序。"
+            "上限 2^53-1，保证浏览器 / JavaScript 一次性精确传值"
+        ),
+    )
+    customers: list[AllocationCustomerInput] = Field(
+        min_length=1,
+        max_length=MAX_ALLOCATION_CUSTOMERS,
+        description=(
+            f"各户到期空头手数，合计至多 {MAX_ALLOCATION_LOTS} 手"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _check_total(self) -> "AllocationInput":
+        ids = [customer.customer_id for customer in self.customers]
+        if len(ids) != len(set(ids)):
+            raise ValueError("customer_id 必须唯一")
+        total = sum(customer.short_lots for customer in self.customers)
+        if total > MAX_ALLOCATION_LOTS:
+            raise ValueError(
+                f"各户空头手数合计不得超过 {MAX_ALLOCATION_LOTS}，当前为 {total}"
+            )
+        return self
+
+
+class AssignedLotsInput(BaseModel):
+    """登记或更正柜台累计指派数。"""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"example": {"assigned_lots": 4, "expected_version": 1}},
+    )
+
+    assigned_lots: int = Field(
+        ge=0,
+        description=(
+            "柜台累计指派手数：不得低于已签发手数，不得超过该档手数与各户"
+            "空头合计的较小值"
+        ),
+    )
+    expected_version: int | None = Field(
+        default=None,
+        ge=1,
+        description="可选：分派版本；填写时若版本已变化则退回整笔更正",
+    )
+
+
+class TicketInput(BaseModel):
+    """按户签发一张交收指令。"""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {"customer_id": "C001", "lots": 2, "expected_version": 1}
+        },
+    )
+
+    customer_id: str = Field(min_length=1, max_length=64)
+    lots: int = Field(ge=1, description="签发手数；不得超过该户待签发手数")
+    expected_version: int = Field(
+        ge=1,
+        description=(
+            "查询名单时得到的分派版本；若此后累计数被更正或签发过新指令，"
+            "本次签发作废并要求重新查询"
+        ),
+    )
+
+
+class DrawUnitOut(BaseModel):
+    position: int = Field(description="从 1 开始的抽签位次")
+    customer_id: str
+    lot_no: int = Field(description="该户第几手")
+
+
+class CustomerAllocationOut(BaseModel):
+    customer_id: str
+    short_lots: int = Field(description="该户到期空头手数")
+    ticketed_lots: int = Field(description="已签发指令覆盖的手数")
+    pending_lots: int = Field(description="当前待签发手数")
+    allocated_lots: int = Field(
+        description="按累计指派数分到该户的手数（已签发 + 待签发）"
+    )
+
+
+class TicketOut(BaseModel):
+    ticket_id: str
+    seq: int
+    issued_at: datetime
+    customer_id: str
+    lots: int
+    leg_id: str
+    option_type: Literal["call", "put"]
+    strike_cents: int
+    batch: int
+    cash_delta_cents: int = Field(
+        description="按该档行权价和方向计算的钱券收付：现金为正表示收钱"
+    )
+    shares_delta: int = Field(
+        description="按该档行权价和方向计算的钱券收付：持股为正表示收券"
+    )
+
+
+class AllocationOut(BaseModel):
+    scenario_id: str
+    leg_id: str
+    option_type: Literal["call", "put"]
+    strike_cents: int
+    batch: int
+    contracts: int = Field(description="该档手数")
+    seed: int
+    version: int = Field(description="分派版本；签发时必须回传")
+    assigned_lots: int = Field(description="柜台累计指派手数")
+    min_assigned_lots: int = Field(description="下限：已签发手数")
+    max_assigned_lots: int = Field(
+        description="上限：该档手数与各户空头合计手数的较小值"
+    )
+    total_short_lots: int = Field(description="各户空头手数合计")
+    ticketed_lots: int = Field(description="已签发指令合计手数")
+    pending_lots: int = Field(description="尚未签发的总待签发手数")
+    draw_order_digest: str = Field(
+        description="逐手抽签顺序的指纹；同种子同客户手数可复算比对"
+    )
+    draw_order: list[DrawUnitOut] = Field(
+        description="固定下来的逐手抽签顺序（按位次），可复算核对"
+    )
+    customers: list[CustomerAllocationOut]
+    tickets: list[TicketOut] = Field(description="已签发指令，按签发顺序")
+
+
+class AllocationTicketOut(BaseModel):
+    allocation: AllocationOut
+    ticket: TicketOut
+
+
+class DemoAllocationOut(BaseModel):
+    scenario_id: str
+    allocation: AllocationOut
+

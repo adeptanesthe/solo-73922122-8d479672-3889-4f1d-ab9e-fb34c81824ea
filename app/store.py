@@ -8,7 +8,17 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Iterable
 
-from .domain import Leg, SettlementResult, calculate
+from .allocation import (
+    Allocation,
+    AllocationAlreadyExistsError,
+    AllocationCustomer,
+    StaleAllocationVersionError,
+    Ticket,
+    create_allocation,
+    issue_ticket,
+    set_assigned_lots,
+)
+from .domain import Leg, SettlementResult, UnknownLegError, calculate
 
 
 def utcnow() -> datetime:
@@ -36,6 +46,7 @@ class Scenario:
     opening_shares: int
     legs: tuple[Leg, ...]
     reports: list[ReportEvent] = field(default_factory=list)
+    allocations: dict[str, Allocation] = field(default_factory=dict)
     next_seq: int = 1
 
     def evaluate(self) -> SettlementResult:
@@ -43,6 +54,10 @@ class Scenario:
 
 
 class ScenarioNotFoundError(KeyError):
+    pass
+
+
+class AllocationNotFoundError(KeyError):
     pass
 
 
@@ -109,39 +124,144 @@ class Store:
             if scenario is None:
                 raise ScenarioNotFoundError(scenario_id)
 
-            updates = list(updates)
+            return self._apply_reports_locked(scenario, updates)
 
-            # Imported lazily to keep the store free of domain-validation
-            # details in its public signature.
-            from .domain import apply_cumulative_reports
+    def _apply_reports_locked(
+        self,
+        scenario: Scenario,
+        updates: Iterable[tuple[str, int | None, int | None]],
+    ) -> tuple[Scenario, list[ReportEvent]]:
+        updates = list(updates)
 
-            new_legs = apply_cumulative_reports(scenario.legs, updates)
-            candidate = replace(scenario, legs=new_legs)
-            result = candidate.evaluate()
+        # Imported lazily to keep the store free of domain-validation details
+        # in its public signature.
+        from .domain import apply_cumulative_reports
 
-            events: list[ReportEvent] = []
-            seq = scenario.next_seq
-            for leg_id, accepted, rejected in updates:
-                leg = next(leg for leg in new_legs if leg.leg_id == leg_id)
-                events.append(
-                    ReportEvent(
-                        seq=seq,
-                        reported_at=utcnow(),
-                        leg_id=leg_id,
-                        submitted_accepted_lots=accepted,
-                        submitted_rejected_lots=rejected,
-                        accepted_lots=leg.accepted_lots,
-                        rejected_lots=leg.rejected_lots,
-                        feasible=result.feasible,
-                        minimum_top_up_cents=result.minimum_top_up_cents,
-                    )
+        new_legs = apply_cumulative_reports(scenario.legs, updates)
+        candidate = replace(scenario, legs=new_legs)
+        result = candidate.evaluate()
+
+        events: list[ReportEvent] = []
+        seq = scenario.next_seq
+        for leg_id, accepted, rejected in updates:
+            leg = next(leg for leg in new_legs if leg.leg_id == leg_id)
+            events.append(
+                ReportEvent(
+                    seq=seq,
+                    reported_at=utcnow(),
+                    leg_id=leg_id,
+                    submitted_accepted_lots=accepted,
+                    submitted_rejected_lots=rejected,
+                    accepted_lots=leg.accepted_lots,
+                    rejected_lots=leg.rejected_lots,
+                    feasible=result.feasible,
+                    minimum_top_up_cents=result.minimum_top_up_cents,
                 )
-                seq += 1
+            )
+            seq += 1
 
-            candidate.reports = scenario.reports + events
-            candidate.next_seq = seq
-            self._scenarios[scenario_id] = candidate
-            return candidate, events
+        candidate.reports = scenario.reports + events
+        candidate.next_seq = seq
+        self._scenarios[scenario.scenario_id] = candidate
+        return candidate, events
+
+    def _scenario_locked(self, scenario_id: str) -> Scenario:
+        scenario = self._scenarios.get(scenario_id)
+        if scenario is None:
+            raise ScenarioNotFoundError(scenario_id)
+        return scenario
+
+    def _mutable_copy(self, scenario: Scenario) -> Scenario:
+        """Copy a scenario with its allocations mapping detached."""
+
+        return replace(scenario, allocations=dict(scenario.allocations))
+
+    def _leg_locked(self, scenario: Scenario, leg_id: str) -> Leg:
+        for leg in scenario.legs:
+            if leg.leg_id == leg_id:
+                return leg
+        raise UnknownLegError(f"leg {leg_id}: unknown leg")
+
+    def create_allocation(
+        self,
+        scenario_id: str,
+        leg_id: str,
+        seed: int,
+        customers: Iterable[AllocationCustomer],
+    ) -> Allocation:
+        """Create the allocation snapshot for one short-assignment tier."""
+
+        with self._lock:
+            scenario = self._mutable_copy(self._scenario_locked(scenario_id))
+            if leg_id in scenario.allocations:
+                raise AllocationAlreadyExistsError(
+                    f"leg {leg_id}: 该档已建立离线分派"
+                )
+            leg = self._leg_locked(scenario, leg_id)
+            allocation = create_allocation(leg, seed, customers)
+            scenario.allocations[leg_id] = allocation
+            self._scenarios[scenario_id] = scenario
+            return allocation
+
+    def get_allocation(self, scenario_id: str, leg_id: str) -> Allocation:
+        with self._lock:
+            scenario = self._scenario_locked(scenario_id)
+            allocation = scenario.allocations.get(leg_id)
+            if allocation is None:
+                raise AllocationNotFoundError(
+                    f"leg {leg_id}: 该档尚未建立离线分派"
+                )
+            return allocation
+
+    def update_assigned_lots(
+        self,
+        scenario_id: str,
+        leg_id: str,
+        assigned_lots: int,
+        expected_version: int | None,
+    ) -> Allocation:
+        """Register or correct the cumulative assigned count atomically."""
+
+        with self._lock:
+            scenario = self._mutable_copy(self._scenario_locked(scenario_id))
+            allocation = scenario.allocations.get(leg_id)
+            if allocation is None:
+                raise AllocationNotFoundError(
+                    f"leg {leg_id}: 该档尚未建立离线分派"
+                )
+            if expected_version is not None and expected_version != allocation.version:
+                raise StaleAllocationVersionError(
+                    f"分派版本已变化（当前 {allocation.version}，请求 "
+                    f"{expected_version}），请重新查询名单"
+                )
+            updated = set_assigned_lots(allocation, assigned_lots)
+            scenario.allocations[leg_id] = updated
+            self._scenarios[scenario_id] = scenario
+            return updated
+
+    def issue_ticket(
+        self,
+        scenario_id: str,
+        leg_id: str,
+        customer_id: str,
+        lots: int,
+        expected_version: int,
+    ) -> tuple[Allocation, Ticket]:
+        """Issue one ticket under the allocation lock."""
+
+        with self._lock:
+            scenario = self._mutable_copy(self._scenario_locked(scenario_id))
+            allocation = scenario.allocations.get(leg_id)
+            if allocation is None:
+                raise AllocationNotFoundError(
+                    f"leg {leg_id}: 该档尚未建立离线分派"
+                )
+            updated = issue_ticket(
+                allocation, customer_id, lots, expected_version, utcnow()
+            )
+            scenario.allocations[leg_id] = updated
+            self._scenarios[scenario_id] = scenario
+            return updated, updated.tickets[-1]
 
     def clear(self) -> None:
         with self._lock:

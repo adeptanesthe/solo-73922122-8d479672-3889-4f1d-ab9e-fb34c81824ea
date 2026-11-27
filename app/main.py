@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Path, status
 
 from . import __version__
+from .allocation import (
+    Allocation,
+    AllocationCustomer,
+    AllocationError,
+    CustomerNotFoundError,
+    Ticket,
+    summarize,
+)
 from .domain import (
     CumulativeReportError,
     DomainError,
@@ -16,7 +26,14 @@ from .domain import (
     UnknownLegError,
 )
 from .schemas import (
+    AllocationInput,
+    AllocationOut,
+    AllocationTicketOut,
+    AssignedLotsInput,
     BatchBalanceOut,
+    CustomerAllocationOut,
+    DemoAllocationOut,
+    DrawUnitOut,
     EvaluationOut,
     LegOut,
     LegPlanOut,
@@ -25,8 +42,16 @@ from .schemas import (
     ReportsInput,
     ScenarioInput,
     ScenarioOut,
+    TicketInput,
+    TicketOut,
 )
-from .store import ReportEvent, Scenario, ScenarioNotFoundError, Store
+from .store import (
+    AllocationNotFoundError,
+    ReportEvent,
+    Scenario,
+    ScenarioNotFoundError,
+    Store,
+)
 
 app = FastAPI(
     title="期权到期轧差试算 API",
@@ -38,11 +63,19 @@ app = FastAPI(
         "**演示流程**：在 `ops` 分组执行 `POST /demo/scenarios` 一键建演示单 → "
         "把返回的 `scenario_id` 填进 `POST /scenarios/{scenario_id}/reports` 的"
         "累计受理/拒绝回报 → 响应里的 `evaluation` 即重算结果；柜台回报历史见 "
-        "`GET /scenarios/{scenario_id}/reports`。"
+        "`GET /scenarios/{scenario_id}/reports`。\n\n"
+        "**空头分派演示**：`POST /demo/allocations` 建演示单并为 S1 空头档建立"
+        "离线分派 → `GET /scenarios/{scenario_id}/legs/S1/allocation` 查名单与 "
+        "`version` → 按户 `POST .../tickets` 签发 → "
+        "`PUT .../allocation/assigned-lots` 下调累计指派后旧版本签发会被退回。"
     ),
     openapi_tags=[
         {"name": "scenarios", "description": "建单、查询、重算"},
         {"name": "reports", "description": "柜台累计受理/拒绝回报"},
+        {
+            "name": "allocations",
+            "description": "空头指派档的离线分派：逐手抽签、累计指派、按户签发",
+        },
         {"name": "ops", "description": "健康检查与元信息"},
     ],
 )
@@ -179,6 +212,66 @@ def _report_out(event: ReportEvent) -> ReportRecordOut:
         submitted_rejected_lots=event.submitted_rejected_lots,
         feasible=event.feasible,
         minimum_top_up_cents=event.minimum_top_up_cents,
+    )
+
+
+def _ticket_out(ticket: Ticket) -> TicketOut:
+    return TicketOut(
+        ticket_id=ticket.ticket_id,
+        seq=ticket.seq,
+        issued_at=ticket.issued_at,
+        customer_id=ticket.customer_id,
+        lots=ticket.lots,
+        leg_id=ticket.leg_id,
+        option_type=ticket.option_type,
+        strike_cents=ticket.strike_cents,
+        batch=ticket.batch,
+        cash_delta_cents=ticket.cash_delta_cents,
+        shares_delta=ticket.shares_delta,
+    )
+
+
+def _allocation_out(
+    scenario_id: str, allocation: Allocation
+) -> AllocationOut:
+    summary = summarize(allocation)
+    return AllocationOut(
+        scenario_id=scenario_id,
+        leg_id=allocation.leg_id,
+        option_type=allocation.option_type,
+        strike_cents=allocation.strike_cents,
+        batch=allocation.batch,
+        contracts=allocation.contracts,
+        seed=allocation.seed,
+        version=allocation.version,
+        assigned_lots=allocation.assigned_lots,
+        min_assigned_lots=allocation.ticketed_lots,
+        max_assigned_lots=allocation.max_assigned_lots,
+        total_short_lots=allocation.total_short_lots,
+        ticketed_lots=allocation.ticketed_lots,
+        pending_lots=sum(
+            customer.pending_lots for customer in summary.customers
+        ),
+        draw_order_digest=summary.draw_order_digest,
+        draw_order=[
+            DrawUnitOut(
+                position=unit.position,
+                customer_id=unit.customer_id,
+                lot_no=unit.lot_no,
+            )
+            for unit in summary.draw_units
+        ],
+        customers=[
+            CustomerAllocationOut(
+                customer_id=customer.customer_id,
+                short_lots=customer.short_lots,
+                ticketed_lots=customer.ticketed_lots,
+                pending_lots=customer.pending_lots,
+                allocated_lots=customer.allocated_lots,
+            )
+            for customer in summary.customers
+        ],
+        tickets=[_ticket_out(ticket) for ticket in allocation.tickets],
     )
 
 
@@ -321,3 +414,157 @@ def delete_scenario(scenario_id: ScenarioId, store: StoreDep) -> None:
         store.delete(scenario_id)
     except ScenarioNotFoundError as error:
         raise HTTPException(status_code=404, detail="scenario not found") from error
+
+
+@app.post(
+    "/demo/allocations",
+    response_model=DemoAllocationOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["ops"],
+    summary="一键演示：建演示单、为 S1 档建立分派并登记累计指派至上限",
+)
+def create_demo_allocation(store: StoreDep) -> DemoAllocationOut:
+    scenario = _create(_DEMO_SCENARIO, store)
+    scenario_id = scenario.scenario_id
+    with _allocation_errors():
+        store.create_allocation(
+            scenario_id,
+            "S1",
+            seed=20261127,
+            customers=[
+                AllocationCustomer(customer_id="C001", short_lots=3),
+                AllocationCustomer(customer_id="C002", short_lots=2),
+                AllocationCustomer(customer_id="C003", short_lots=1),
+            ],
+        )
+        allocation = store.update_assigned_lots(
+            scenario_id, "S1", 2, expected_version=None
+        )
+    return DemoAllocationOut(
+        scenario_id=scenario_id,
+        allocation=_allocation_out(scenario_id, allocation),
+    )
+
+
+@contextmanager
+def _allocation_errors() -> Iterator[None]:
+    """Map allocation rule violations onto the documented HTTP contract."""
+
+    try:
+        yield
+    except ScenarioNotFoundError as error:
+        raise HTTPException(status_code=404, detail="scenario not found") from error
+    except (
+        AllocationNotFoundError,
+        UnknownLegError,
+        CustomerNotFoundError,
+    ) as error:
+        # KeyError messages are repr-quoted; use the bare message.
+        message = error.args[0] if error.args else str(error)
+        raise HTTPException(status_code=404, detail=message) from error
+    except AllocationError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.post(
+    "/scenarios/{scenario_id}/legs/{leg_id}/allocation",
+    response_model=AllocationOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["allocations"],
+    summary="为空头指派档登记各户空头手数并固定逐手抽签顺序",
+    responses={
+        404: {"description": "试算单或档位不存在"},
+        409: {"description": "该档不是空头指派，或已建立过分派"},
+    },
+)
+def create_allocation_endpoint(
+    payload: AllocationInput,
+    scenario_id: ScenarioId,
+    leg_id: Annotated[str, Path(min_length=1, max_length=40)],
+    store: StoreDep,
+) -> AllocationOut:
+    customers = [
+        AllocationCustomer(
+            customer_id=customer.customer_id, short_lots=customer.short_lots
+        )
+        for customer in payload.customers
+    ]
+    with _allocation_errors():
+        allocation = store.create_allocation(
+            scenario_id, leg_id, payload.seed, customers
+        )
+    return _allocation_out(scenario_id, allocation)
+
+
+@app.get(
+    "/scenarios/{scenario_id}/legs/{leg_id}/allocation",
+    response_model=AllocationOut,
+    tags=["allocations"],
+    summary="查询各户待签发手数与已签发指令（含钱券收付）",
+    responses={404: {"description": "试算单、档位或分派不存在"}},
+)
+def get_allocation_endpoint(
+    scenario_id: ScenarioId,
+    leg_id: Annotated[str, Path(min_length=1, max_length=40)],
+    store: StoreDep,
+) -> AllocationOut:
+    with _allocation_errors():
+        allocation = store.get_allocation(scenario_id, leg_id)
+    return _allocation_out(scenario_id, allocation)
+
+
+@app.put(
+    "/scenarios/{scenario_id}/legs/{leg_id}/allocation/assigned-lots",
+    response_model=AllocationOut,
+    tags=["allocations"],
+    summary="登记或更正柜台累计指派数（超界整笔退回）",
+    responses={
+        404: {"description": "试算单、档位或分派不存在"},
+        409: {"description": "低于已签发手数或超过上限，整笔更正不生效"},
+    },
+)
+def update_assigned_lots_endpoint(
+    payload: AssignedLotsInput,
+    scenario_id: ScenarioId,
+    leg_id: Annotated[str, Path(min_length=1, max_length=40)],
+    store: StoreDep,
+) -> AllocationOut:
+    with _allocation_errors():
+        allocation = store.update_assigned_lots(
+            scenario_id,
+            leg_id,
+            payload.assigned_lots,
+            payload.expected_version,
+        )
+    return _allocation_out(scenario_id, allocation)
+
+
+@app.post(
+    "/scenarios/{scenario_id}/legs/{leg_id}/tickets",
+    response_model=AllocationTicketOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["allocations"],
+    summary="按户签发交收指令；需带查询时的分派版本",
+    responses={
+        404: {"description": "试算单、档位、分派或客户不存在"},
+        409: {"description": "版本已过期、签发手数超过待签发手数或分派未建立"},
+    },
+)
+def issue_ticket_endpoint(
+    payload: TicketInput,
+    scenario_id: ScenarioId,
+    leg_id: Annotated[str, Path(min_length=1, max_length=40)],
+    store: StoreDep,
+) -> AllocationTicketOut:
+    with _allocation_errors():
+        allocation, ticket = store.issue_ticket(
+            scenario_id,
+            leg_id,
+            payload.customer_id,
+            payload.lots,
+            payload.expected_version,
+        )
+    return AllocationTicketOut(
+        allocation=_allocation_out(scenario_id, allocation),
+        ticket=_ticket_out(ticket),
+    )

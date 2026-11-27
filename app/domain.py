@@ -130,18 +130,48 @@ class SettlementResult:
     best_case_ending_shares: tuple[int, ...] | None = None
 
 
+def short_assignment_cash_delta(
+    option_type: str, strike_cents: int, lots: int
+) -> int:
+    """Signed cash for assigned short lots: positive means cash comes in.
+
+    A short call delivers shares and receives the strike; a short put receives
+    shares and pays the strike.
+    """
+
+    if option_type not in (CALL, PUT):
+        raise DomainError("option_type must be call or put")
+    if strike_cents < 0:
+        raise DomainError("strike_cents must be >= 0")
+    if lots < 0:
+        raise DomainError("lots must be >= 0")
+    notional = strike_cents * SHARES_PER_CONTRACT * lots
+    return notional if option_type == CALL else -notional
+
+
+def short_assignment_shares_delta(option_type: str, lots: int) -> int:
+    """Signed shares for assigned short lots: positive means shares come in."""
+
+    if option_type not in (CALL, PUT):
+        raise DomainError("option_type must be call or put")
+    if lots < 0:
+        raise DomainError("lots must be >= 0")
+    shares = SHARES_PER_CONTRACT * lots
+    return -shares if option_type == CALL else shares
+
+
 def _cash_delta(leg: Leg, settled_lots: int) -> int:
     """Signed cash flow: positive means cash comes in for this leg."""
 
     if settled_lots == 0:
         return 0
-    notional = leg.strike_cents * SHARES_PER_CONTRACT * settled_lots
     if leg.is_short:
-        # Assigned short: a call delivers shares and receives cash; a put
-        # receives shares and pays cash.
-        return notional if leg.option_type == CALL else -notional
+        return short_assignment_cash_delta(
+            leg.option_type, leg.strike_cents, settled_lots
+        )
     # Long exercise: a call pays cash and receives shares; a put delivers
     # shares and receives cash.
+    notional = leg.strike_cents * SHARES_PER_CONTRACT * settled_lots
     return -notional if leg.option_type == CALL else notional
 
 
@@ -150,9 +180,9 @@ def _shares_delta(leg: Leg, settled_lots: int) -> int:
 
     if settled_lots == 0:
         return 0
-    shares = SHARES_PER_CONTRACT * settled_lots
     if leg.is_short:
-        return -shares if leg.option_type == CALL else shares
+        return short_assignment_shares_delta(leg.option_type, settled_lots)
+    shares = SHARES_PER_CONTRACT * settled_lots
     return shares if leg.option_type == CALL else -shares
 
 
